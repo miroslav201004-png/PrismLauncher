@@ -777,7 +777,7 @@ void ResourcePage::onTranslateClicked()
         bool failed = false;
     };
     auto state = std::make_shared<State>();
-    state->parts = QStringList(chunks.size());
+    state->parts.resize(chunks.size());
     state->pending = chunks.size();
 
     QPointer<ResourcePage> self(this);
@@ -786,13 +786,14 @@ void ResourcePage::onTranslateClicked()
             return;  // another pack was selected meanwhile
         self->m_ui->translateButton->setEnabled(true);
         if (state->failed) {
-            self->m_ui->translateButton->setText(tr("Translate"));
-            QMessageBox::warning(self, tr("Translation failed"), tr("Could not reach Google Translate. Check your connection."));
+            self->m_ui->translateButton->setText(self->tr("Translate"));
+            QMessageBox::warning(self.data(), self->tr("Translation failed"),
+                                 self->tr("Could not reach Google Translate. Check your connection."));
             return;
         }
         auto translated = state->parts.join("\n").toHtmlEscaped().replace("\n", "<br>");
         self->m_translated = true;
-        self->m_ui->translateButton->setText(tr("Show original"));
+        self->m_ui->translateButton->setText(self->tr("Show original"));
         self->m_ui->packDescription->setHtml(self->m_descHeaderHtml + translated);
     };
 
@@ -808,9 +809,8 @@ void ResourcePage::onTranslateClicked()
         QNetworkRequest request(url);
         request.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
 
-        QUrlQuery body;
-        body.addQueryItem("q", chunks[i]);
-        auto* reply = APPLICATION->network()->post(request, body.query(QUrl::FullyEncoded).toUtf8());
+        const QByteArray body = "q=" + QUrl::toPercentEncoding(chunks[i]);
+        auto* reply = APPLICATION->network()->post(request, body);
 
         connect(reply, &QNetworkReply::finished, this, [reply, i, state, finish]() {
             reply->deleteLater();
