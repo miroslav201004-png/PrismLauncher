@@ -45,6 +45,16 @@
 #include <QDesktopServices>
 #include <QKeyEvent>
 #include <QMessageBox>
+#include <memory>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QPointer>
+#include <QTextDocument>
+#include <QUrlQuery>
+#include "translations/TranslationsModel.h"
 #include <algorithm>
 #include <utility>
 
@@ -118,6 +128,7 @@ ResourcePage::ResourcePage(ResourceDownloadDialog* parent,
     m_ui->packView->viewport()->installEventFilter(this);
 
     connect(m_ui->packDescription, &QTextBrowser::anchorClicked, this, &ResourcePage::openUrl);
+    connect(m_ui->translateButton, &QPushButton::clicked, this, &ResourcePage::onTranslateClicked);
 
     connect(m_ui->packView, &QAbstractItemView::doubleClicked, this, &ResourcePage::onResourceToggle);
     connect(delegate, &ProjectItemDelegate::checkboxClicked, this, &ResourcePage::onResourceToggle);
@@ -226,6 +237,12 @@ void ResourcePage::updateUi(const QModelIndex& index)
         return;
     }
 
+    // a new pack was selected: drop any translation state
+    m_translated = false;
+    m_translateGeneration++;
+    m_ui->translateButton->setText(tr("Translate"));
+    m_ui->translateButton->setEnabled(true);
+
     auto currentPack = getCurrentPack();
     if (!currentPack) {
         m_ui->packDescription->setHtml({});
@@ -294,8 +311,10 @@ void ResourcePage::updateUi(const QModelIndex& index)
 
     text += "<hr>";
 
-    m_ui->packDescription->setHtml(StringUtils::htmlListPatch(
-        text + (currentPack->extraData.body.isEmpty() ? currentPack->description : markdownToHTML(currentPack->extraData.body))));
+    m_descHeaderHtml = text;
+    m_descBodyHtml = currentPack->extraData.body.isEmpty() ? currentPack->description : markdownToHTML(currentPack->extraData.body);
+
+    m_ui->packDescription->setHtml(StringUtils::htmlListPatch(text + m_descBodyHtml));
     m_ui->packDescription->flush();
 
     refreshVersionComboBox();
@@ -687,3 +706,131 @@ void ResourcePage::reloadCurrentVersions()
     m_model->loadEntry(index);
 }
 }  // namespace ResourceDownload
+
+
+namespace {
+// "uk_UA" -> "uk", "zh_CN" -> "zh-CN", "nb_NO" -> "no"
+QString googleLangCode(const QString& key)
+{
+    if (key.startsWith("zh_TW") || key.startsWith("zh_HK"))
+        return "zh-TW";
+    if (key.startsWith("zh"))
+        return "zh-CN";
+    auto lang = key.section('_', 0, 0);
+    if (lang == "nb" || lang == "nn")
+        return "no";
+    if (lang == "he")
+        return "iw";
+    return lang.isEmpty() ? QStringLiteral("en") : lang;
+}
+
+QStringList splitIntoChunks(const QString& text, int maxLen = 3500)
+{
+    QStringList chunks;
+    QString current;
+    for (const auto& line : text.split('\n')) {
+        if (!current.isEmpty() && current.size() + line.size() + 1 > maxLen) {
+            chunks << current;
+            current.clear();
+        }
+        // a single huge line: cut it
+        QString rest = line;
+        while (rest.size() > maxLen) {
+            chunks << rest.left(maxLen);
+            rest = rest.mid(maxLen);
+        }
+        current += (current.isEmpty() ? "" : "\n") + rest;
+    }
+    if (!current.isEmpty())
+        chunks << current;
+    return chunks;
+}
+}  // namespace
+
+void ResourcePage::onTranslateClicked()
+{
+    // second click: back to the original text
+    if (m_translated) {
+        m_translated = false;
+        m_ui->translateButton->setText(tr("Translate"));
+        m_ui->packDescription->setHtml(StringUtils::htmlListPatch(m_descHeaderHtml + m_descBodyHtml));
+        return;
+    }
+    if (!getCurrentPack() || m_descBodyHtml.isEmpty())
+        return;
+
+    QTextDocument doc;
+    doc.setHtml(m_descBodyHtml);
+    const auto chunks = splitIntoChunks(doc.toPlainText().trimmed());
+    if (chunks.isEmpty())
+        return;
+
+    const QString target = googleLangCode(APPLICATION->translations()->selectedLanguage());
+    const int generation = ++m_translateGeneration;
+
+    m_ui->translateButton->setEnabled(false);
+    m_ui->translateButton->setText(tr("Translating..."));
+
+    struct State {
+        QStringList parts;
+        int pending = 0;
+        bool failed = false;
+    };
+    auto state = std::make_shared<State>();
+    state->parts = QStringList(chunks.size());
+    state->pending = chunks.size();
+
+    QPointer<ResourcePage> self(this);
+    auto finish = [self, state, generation]() {
+        if (!self || generation != self->m_translateGeneration)
+            return;  // another pack was selected meanwhile
+        self->m_ui->translateButton->setEnabled(true);
+        if (state->failed) {
+            self->m_ui->translateButton->setText(tr("Translate"));
+            QMessageBox::warning(self, tr("Translation failed"), tr("Could not reach Google Translate. Check your connection."));
+            return;
+        }
+        auto translated = state->parts.join("\n").toHtmlEscaped().replace("\n", "<br>");
+        self->m_translated = true;
+        self->m_ui->translateButton->setText(tr("Show original"));
+        self->m_ui->packDescription->setHtml(self->m_descHeaderHtml + translated);
+    };
+
+    for (int i = 0; i < chunks.size(); i++) {
+        QUrl url("https://translate.googleapis.com/translate_a/single");
+        QUrlQuery query;
+        query.addQueryItem("client", "gtx");
+        query.addQueryItem("sl", "auto");
+        query.addQueryItem("tl", target);
+        query.addQueryItem("dt", "t");
+        url.setQuery(query);
+
+        QNetworkRequest request(url);
+        request.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
+
+        QUrlQuery body;
+        body.addQueryItem("q", chunks[i]);
+        auto* reply = APPLICATION->network()->post(request, body.query(QUrl::FullyEncoded).toUtf8());
+
+        connect(reply, &QNetworkReply::finished, this, [reply, i, state, finish]() {
+            reply->deleteLater();
+            bool ok = reply->error() == QNetworkReply::NoError;
+            if (ok) {
+                auto json = QJsonDocument::fromJson(reply->readAll());
+                if (json.isArray() && !json.array().isEmpty() && json.array().at(0).isArray()) {
+                    QString out;
+                    for (const auto& seg : json.array().at(0).toArray())
+                        if (seg.isArray())
+                            out += seg.toArray().at(0).toString();
+                    state->parts[i] = out;
+                } else {
+                    ok = false;
+                }
+            }
+            if (!ok)
+                state->failed = true;
+            if (--state->pending == 0)
+                finish();
+        });
+    }
+}

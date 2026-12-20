@@ -126,6 +126,8 @@ class ResourcePage : public QWidget, public BasePage {
 
     void openUrl(QUrl);
 
+    void onTranslateClicked();
+
     void refreshVersionComboBox();
     void restoreSelectedVersion(const ModPlatform::IndexedPack::Ptr& currentPack);
 
@@ -146,6 +148,12 @@ class ResourcePage : public QWidget, public BasePage {
     QTimer m_searchTimer;
 
     bool m_projectMode = false;
+
+    // description translation state
+    QString m_descHeaderHtml;
+    QString m_descBodyHtml;
+    bool m_translated = false;
+    int m_translateGeneration = 0;
 
     QSet<int> m_enableQueue;
 
