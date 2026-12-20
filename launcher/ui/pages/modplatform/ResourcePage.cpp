@@ -708,6 +708,8 @@ void ResourcePage::reloadCurrentVersions()
 }  // namespace ResourceDownload
 
 
+namespace ResourceDownload {
+
 namespace {
 // "uk_UA" -> "uk", "zh_CN" -> "zh-CN", "nb_NO" -> "no"
 QString googleLangCode(const QString& key)
@@ -834,3 +836,5 @@ void ResourcePage::onTranslateClicked()
         });
     }
 }
+
+}  // namespace ResourceDownload
